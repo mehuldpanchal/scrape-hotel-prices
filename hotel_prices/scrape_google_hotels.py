@@ -1,0 +1,195 @@
+"""Scrape per-OTA nightly prices for one hotel from Google Hotels.
+
+Google Hotels' "Prices" tab aggregates the rates offered by Hilton.com, Booking.com,
+Expedia, Hotels.com, Priceline, Agoda, Trip.com and others, so one page per night
+covers every OTA.
+
+Usage:
+    python hotel_prices/scrape_google_hotels.py \
+        --hotel "Hotel Fort Des Moines, Curio Collection by Hilton" \
+        --start 2026-11-30 --nights 7 --out out
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime as dt
+import json
+import re
+import urllib.parse
+from pathlib import Path
+
+from playwright.async_api import Page, TimeoutError as PWTimeout, async_playwright
+
+PRICE_RE = re.compile(r"^\$\s?([\d,]+)$")
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+SKIP_LINES = {
+    "visit site", "view site", "official site", "free cancellation", "deal",
+    "great deal", "sponsored", "ad", "all options", "prices", "overview",
+    "reviews", "photos", "about", "location", "featured options",
+}
+
+
+def search_url(hotel: str, checkin: dt.date, adults: int) -> str:
+    qs = urllib.parse.urlencode(
+        {
+            "q": hotel,
+            "hl": "en-US",
+            "gl": "us",
+            "curr": "USD",
+            "checkin": checkin.isoformat(),
+            "checkout": (checkin + dt.timedelta(days=1)).isoformat(),
+            "adults": adults,
+        }
+    )
+    return f"https://www.google.com/travel/search?{qs}"
+
+
+async def click_first(page: Page, selectors: list[str], timeout: int = 4000) -> bool:
+    for sel in selectors:
+        loc = page.locator(sel).first
+        try:
+            await loc.wait_for(state="visible", timeout=timeout)
+            await loc.click()
+            return True
+        except PWTimeout:
+            continue
+        except Exception:
+            continue
+    return False
+
+
+def parse_providers(text: str) -> list[dict]:
+    """Heuristic: a provider name line followed (within a few lines) by a $price."""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    out: list[dict] = []
+    seen: set[str] = set()
+    for i, line in enumerate(lines):
+        low = line.lower()
+        if PRICE_RE.match(line) or low in SKIP_LINES or len(line) > 40:
+            continue
+        looks_like_provider = bool(
+            re.search(r"\.(com|net|co|ca)\b", low)
+            or re.search(
+                r"\b(booking|expedia|hotels\.com|priceline|agoda|trip\.com|hilton|"
+                r"orbitz|travelocity|kayak|tripadvisor|vio|zenhotels|snaptravel|"
+                r"hotwire|prestigia|super\.com|trivago|getaroom|reservations|"
+                r"skyscanner|momondo|destinia|algotels|bluepillow|hopper)\b",
+                low,
+            )
+        )
+        if not looks_like_provider:
+            continue
+        for j in range(i + 1, min(i + 8, len(lines))):
+            m = PRICE_RE.match(lines[j])
+            if m:
+                name = line
+                if name.lower() not in seen:
+                    seen.add(name.lower())
+                    out.append({"provider": name, "price_usd": int(m.group(1).replace(",", ""))})
+                break
+            # stop if we hit another provider-ish line first
+            if re.search(r"\.(com|net)\b", lines[j].lower()) and j > i + 1:
+                break
+    return out
+
+
+async def scrape_night(page: Page, hotel: str, checkin: dt.date, adults: int, out: Path) -> dict:
+    tag = checkin.isoformat()
+    url = search_url(hotel, checkin, adults)
+    await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    await page.wait_for_timeout(4000)
+
+    # Consent wall (rare from US IPs)
+    await click_first(page, ["button:has-text('Accept all')", "button:has-text('I agree')"], 1500)
+
+    # If we landed on a results list, open the matching hotel.
+    if "/entity/" not in page.url:
+        opened = await click_first(
+            page,
+            [
+                "a[href*='/travel/hotels/entity/']:has-text('Fort Des Moines')",
+                "div[role='listitem'] a:has-text('Fort Des Moines')",
+                "text=Hotel Fort Des Moines",
+            ],
+            6000,
+        )
+        if opened:
+            await page.wait_for_timeout(4000)
+
+    # Go to the Prices tab.
+    await click_first(
+        page,
+        ["[role='tab']:has-text('Prices')", "a:has-text('Prices')", "div:has-text('Prices') >> nth=0"],
+        5000,
+    )
+    await page.wait_for_timeout(4000)
+
+    # Expand every provider.
+    for _ in range(3):
+        if not await click_first(
+            page,
+            [
+                "button:has-text('View more options')",
+                "span:has-text('View more options')",
+                "button:has-text('More options')",
+                "button:has-text('All options')",
+            ],
+            2000,
+        ):
+            break
+        await page.wait_for_timeout(2500)
+
+    text = await page.inner_text("body")
+    (out / f"{tag}.txt").write_text(text)
+    (out / f"{tag}.html").write_text(await page.content())
+    await page.screenshot(path=str(out / f"{tag}.png"), full_page=True)
+
+    providers = parse_providers(text)
+    return {"checkin": tag, "url": page.url, "providers": providers}
+
+
+async def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hotel", required=True)
+    ap.add_argument("--start", required=True, help="first check-in date YYYY-MM-DD")
+    ap.add_argument("--nights", type=int, default=7)
+    ap.add_argument("--adults", type=int, default=2)
+    ap.add_argument("--out", default="out")
+    args = ap.parse_args()
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    start = dt.date.fromisoformat(args.start)
+
+    results = []
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True, args=["--disable-blink-features=AutomationControlled"]
+        )
+        ctx = await browser.new_context(
+            user_agent=UA,
+            locale="en-US",
+            timezone_id="America/Chicago",
+            viewport={"width": 1366, "height": 900},
+        )
+        page = await ctx.new_page()
+        for n in range(args.nights):
+            d = start + dt.timedelta(days=n)
+            try:
+                r = await scrape_night(page, args.hotel, d, args.adults, out)
+            except Exception as e:  # keep going for the other nights
+                r = {"checkin": d.isoformat(), "error": repr(e), "providers": []}
+            print(f"== {d} ({d.strftime('%a')}): {json.dumps(r)}", flush=True)
+            results.append(r)
+        await browser.close()
+
+    (out / "results.json").write_text(json.dumps(results, indent=2))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,35 @@
+name: hotel-prices
+
+on:
+  push:
+    branches: [ccr-c31c6c32-hqfse6]
+    paths: ["hotel_prices/**", ".github/workflows/hotel-prices.yml"]
+  workflow_dispatch:
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Playwright
+        run: |
+          pip install playwright==1.49.1
+          python -m playwright install --with-deps chromium
+      - name: Scrape Google Hotels (all OTAs)
+        run: |
+          python hotel_prices/scrape_google_hotels.py \
+            --hotel "Hotel Fort Des Moines, Curio Collection by Hilton" \
+            --start 2026-11-30 --nights 7 --out out
+      - name: Dump page text for debugging
+        if: always()
+        run: |
+          for f in out/*.txt; do echo "######## $f"; head -c 6000 "$f"; echo; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hotel-prices
+          path: out/
