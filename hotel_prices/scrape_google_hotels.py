@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import datetime as dt
 import json
 import re
@@ -34,6 +35,28 @@ SKIP_LINES = {
 }
 
 
+def _date_msg(d: dt.date) -> bytes:
+    def varint(n: int) -> bytes:
+        out = b""
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            out += bytes([b | (0x80 if n else 0)])
+            if not n:
+                return out
+    body = b"\x08" + varint(d.year) + b"\x10" + varint(d.month) + b"\x18" + varint(d.day)
+    return bytes([len(body)]) + body
+
+
+def build_ts(checkin: dt.date, checkout: dt.date) -> str:
+    """Google Hotels keeps the stay dates in the protobuf `ts` URL param (checkin= is ignored)."""
+    inner = b"\x0a" + _date_msg(checkin) + b"\x12" + _date_msg(checkout)
+    lvl2 = b"\x12" + bytes([len(inner)]) + inner + b"\x32\x02\x08\x02"
+    lvl1 = b"\x12" + bytes([len(lvl2)]) + lvl2
+    raw = b"\x08\x00\x1a" + bytes([len(lvl1)]) + lvl1 + b"\x2a\x07\x0a\x05\x3a\x03USD"
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
 def search_url(hotel: str, checkin: dt.date, adults: int) -> str:
     qs = urllib.parse.urlencode(
         {
@@ -44,6 +67,7 @@ def search_url(hotel: str, checkin: dt.date, adults: int) -> str:
             "checkin": checkin.isoformat(),
             "checkout": (checkin + dt.timedelta(days=1)).isoformat(),
             "adults": adults,
+            "ts": build_ts(checkin, checkin + dt.timedelta(days=1)),
         }
     )
     return f"https://www.google.com/travel/search?{qs}"
