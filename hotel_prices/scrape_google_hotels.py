@@ -64,38 +64,36 @@ async def click_first(page: Page, selectors: list[str], timeout: int = 4000) -> 
 
 
 def parse_providers(text: str) -> list[dict]:
-    """Heuristic: a provider name line followed (within a few lines) by a $price."""
+    """Parse the hotel's "All options" block: provider line followed by a $price."""
     lines = [l.strip() for l in text.splitlines() if l.strip()]
+    # Use the LAST "All options" block (the hotel detail pane), up to its end marker.
+    idx = [i for i, l in enumerate(lines) if l == "All options"]
+    if not idx:
+        return []
+    block = []
+    for l in lines[idx[-1] + 1:]:
+        if l.startswith("View more options") or l in ("Track this hotel", "Sponsored·Similar hotels", "View fewer options"):
+            break
+        block.append(l)
     out: list[dict] = []
     seen: set[str] = set()
-    for i, line in enumerate(lines):
-        low = line.lower()
-        if PRICE_RE.match(line) or low in SKIP_LINES or len(line) > 40:
-            continue
-        looks_like_provider = bool(
-            re.search(r"\.(com|net|co|ca)\b", low)
-            or re.search(
-                r"\b(booking|expedia|hotels\.com|priceline|agoda|trip\.com|hilton|"
-                r"orbitz|travelocity|kayak|tripadvisor|vio|zenhotels|snaptravel|"
-                r"hotwire|prestigia|super\.com|trivago|getaroom|reservations|"
-                r"skyscanner|momondo|destinia|algotels|bluepillow|hopper)\b",
-                low,
-            )
-        )
-        if not looks_like_provider:
-            continue
-        for j in range(i + 1, min(i + 8, len(lines))):
-            m = PRICE_RE.match(lines[j])
-            if m:
-                name = line
-                if name.lower() not in seen:
-                    seen.add(name.lower())
-                    out.append({"provider": name, "price_usd": int(m.group(1).replace(",", ""))})
-                break
-            # stop if we hit another provider-ish line first
-            if re.search(r"\.(com|net)\b", lines[j].lower()) and j > i + 1:
-                break
+    name = None
+    for l in block:
+        m = PRICE_RE.match(l)
+        if m and name:
+            key = name.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append({"provider": name, "price_usd": int(m.group(1).replace(",", ""))})
+            name = None
+        elif not m and l.lower() not in SKIP_LINES and l != "Official Site" and "free" not in l.lower():
+            if name is None or "official site" not in l.lower():
+                name = name if (name and l.lower().startswith("official")) else l
     return out
+
+
+def official_name(name: str) -> str:
+    return "Hilton.com (official site)" if "Fort Des Moines" in name else name
 
 
 async def scrape_night(page: Page, hotel: str, checkin: dt.date, adults: int, out: Path) -> dict:
@@ -137,20 +135,28 @@ async def scrape_night(page: Page, hotel: str, checkin: dt.date, adults: int, ou
                 "button:has-text('View more options')",
                 "span:has-text('View more options')",
                 "button:has-text('More options')",
-                "button:has-text('All options')",
+                "text=/^View more options/",
             ],
             2000,
         ):
             break
         await page.wait_for_timeout(2500)
 
+    dates = []
+    for lab in ("Check-in", "Check-out"):
+        try:
+            dates.append(await page.locator(f"input[aria-label*='{lab}']").last.input_value(timeout=2000))
+        except Exception:
+            dates.append("?")
     text = await page.inner_text("body")
     (out / f"{tag}.txt").write_text(text)
     (out / f"{tag}.html").write_text(await page.content())
     await page.screenshot(path=str(out / f"{tag}.png"), full_page=True)
 
     providers = parse_providers(text)
-    return {"checkin": tag, "url": page.url, "providers": providers}
+    for p_ in providers:
+        p_["provider"] = official_name(p_["provider"])
+    return {"checkin": tag, "page_dates": dates, "url": page.url, "providers": providers}
 
 
 async def main() -> None:
@@ -189,6 +195,23 @@ async def main() -> None:
         await browser.close()
 
     (out / "results.json").write_text(json.dumps(results, indent=2))
+    # Markdown table: rows = OTA, columns = check-in night
+    names: list[str] = []
+    for r in results:
+        for p_ in r["providers"]:
+            if p_["provider"] not in names:
+                names.append(p_["provider"])
+    hdr = [dt.date.fromisoformat(r["checkin"]).strftime("%a %b %d") for r in results]
+    md = ["| OTA | " + " | ".join(hdr) + " |", "|---|" + "---|" * len(hdr)]
+    for n in names:
+        cells = []
+        for r in results:
+            v = next((p_["price_usd"] for p_ in r["providers"] if p_["provider"] == n), None)
+            cells.append(f"${v}" if v is not None else "–")
+        md.append(f"| {n} | " + " | ".join(cells) + " |")
+    table = "\n".join(md)
+    (out / "results.md").write_text(table + "\n")
+    print("RESULTS_TABLE_START\n" + table + "\nRESULTS_TABLE_END", flush=True)
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ jobs:
       - name: Dump page text for debugging
         if: always()
         run: |
-          for f in out/*.txt; do echo "######## $f"; head -c 6000 "$f"; echo; done
+          cat out/results.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
